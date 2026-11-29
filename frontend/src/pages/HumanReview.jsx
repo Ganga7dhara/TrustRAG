@@ -1,4 +1,3 @@
-
 import { useState } from "react";
 
 import {
@@ -70,16 +69,18 @@ function HumanReview() {
   // Loaded API data
   const [dataset, setDataset] = useState(null);
   const [reviews, setReviews] = useState(null);
+  const [correctionMode, setCorrectionMode] = useState(false);
+  const [correctionReason, setCorrectionReason] = useState("");
 
   // Review form
   const [questionId, setQuestionId] = useState("");
   const [system, setSystem] = useState("trustrag");
 
   const [correctnessLabel, setCorrectnessLabel] =
-    useState("correct");
+    useState("");
 
   const [evidenceLabel, setEvidenceLabel] =
-    useState("supported");
+    useState("");
 
   const [reviewerId, setReviewerId] =
     useState("reviewer_1");
@@ -106,6 +107,33 @@ function HumanReview() {
     (item) => item.question_id === questionId
   );
 
+  const runReviews = (reviews?.reviews || []).filter(
+    (item) => item.run_id === runId.trim()
+  );
+  const existingReview = runReviews.find(
+    (item) => item.question_id === questionId && item.system === system
+  );
+  const resetReviewForm = () => {
+    setCorrectionMode(false);
+    setCorrectionReason("");
+    setCorrectnessLabel("");
+    setEvidenceLabel("");
+    setReviewerNotes("");
+    setGroundTruthConfirmed(false);
+  };
+  const beginCorrection = () => {
+    if (!existingReview) return;
+    setCorrectionMode(true);
+    setCorrectnessLabel(existingReview.correctness_label);
+    setEvidenceLabel(existingReview.evidence_label);
+    setReviewerNotes(existingReview.reviewer_notes || "");
+    setReviewerId(existingReview.reviewer_id || "reviewer_1");
+    setCorrectionReason("");
+    setGroundTruthConfirmed(false);
+    setError("");
+    setSuccess("");
+  };
+
   // Load dataset and existing reviews
   const loadReviewData = async () => {
     const cleanDocumentId = documentId.trim();
@@ -127,6 +155,7 @@ function HumanReview() {
     setDataset(null);
     setReviews(null);
     setQuestionId("");
+    resetReviewForm();
 
     try {
       const encodedDocumentId =
@@ -203,6 +232,18 @@ function HumanReview() {
       return;
     }
 
+    if (!correctnessLabel || !evidenceLabel) {
+      setError("Please deliberately select correctness and evidence labels.");
+      return;
+    }
+    if (existingReview && !correctionMode) {
+      setError("This answer already has a review. Choose Correct Saved Review instead.");
+      return;
+    }
+    if (correctionMode && correctionReason.trim().length < 10) {
+      setError("Enter a correction reason of at least 10 characters.");
+      return;
+    }
     if (!groundTruthConfirmed) {
       setError(
         "Please verify the reference answer and generated answer before submitting."
@@ -228,14 +269,21 @@ function HumanReview() {
         ground_truth_confirmed: true,
       };
 
-      await post("/evaluation/review", payload);
+      if (correctionMode) {
+        await post("/evaluation/review/correct", {
+          ...payload,
+          review_id: existingReview.review_id,
+          correction_reason: correctionReason.trim(),
+        });
+      } else {
+        await post("/evaluation/review", payload);
+      }
 
       setSuccess(
-        "Human review submitted successfully."
+        correctionMode ? "Human review corrected; audit history preserved." : "Human review submitted successfully."
       );
 
-      setReviewerNotes("");
-      setGroundTruthConfirmed(false);
+      resetReviewForm();
 
       // Refresh submitted reviews
       const updatedReviews = await api(
@@ -435,7 +483,7 @@ function HumanReview() {
                 value={questionId}
                 onChange={(event) => {
                   setQuestionId(event.target.value);
-                  setGroundTruthConfirmed(false);
+                  resetReviewForm();
                 }}
               >
                 {questions.map((item) => (
@@ -503,7 +551,7 @@ function HumanReview() {
                 value={system}
                 onChange={(event) => {
                   setSystem(event.target.value);
-                  setGroundTruthConfirmed(false);
+                  resetReviewForm();
                 }}
               >
                 {SYSTEMS.map((item) => (
@@ -516,6 +564,29 @@ function HumanReview() {
                 ))}
               </select>
 
+              {existingReview && (
+                <div style={{ marginTop: 14, padding: 16, background: "#f3f7fa", borderRadius: 9 }}>
+                  <strong>Saved review for this run / question / system</strong>
+                  <p>Correctness: {existingReview.correctness_label} | Evidence: {existingReview.evidence_label}</p>
+                  <p style={{ whiteSpace: "pre-wrap" }}><strong>Generated answer:</strong> {existingReview.generated_answer}</p>
+                  <p>Corrections recorded: {(existingReview.correction_history || []).length}</p>
+                  {!correctionMode && (
+                    <button type="button" className="document-secondary-button" onClick={beginCorrection}>
+                      Correct Saved Review
+                    </button>
+                  )}
+                </div>
+              )}
+              {correctionMode && (
+                <div style={{ marginTop: 14 }}>
+                  <label className="document-label">Reason for correction (required)</label>
+                  <textarea style={inputStyle} rows={3} value={correctionReason}
+                    onChange={(event) => setCorrectionReason(event.target.value)}
+                    placeholder="Explain why the previously saved labels were wrong" />
+                  <button type="button" className="document-secondary-button" onClick={resetReviewForm}
+                    style={{ marginTop: 8 }}>Cancel Correction</button>
+                </div>
+              )}
               <div
                 style={{
                   marginTop: 14,
@@ -552,9 +623,11 @@ function HumanReview() {
                   )
                 }
               >
+                <option value="" disabled>Select correctness</option>
                 <option value="correct">
                   Correct
                 </option>
+                <option value="partially_correct">Partially Correct</option>
 
                 <option value="incorrect">
                   Incorrect
@@ -581,6 +654,7 @@ function HumanReview() {
                   )
                 }
               >
+                <option value="" disabled>Select evidence label</option>
                 <option value="supported">
                   Supported
                 </option>
@@ -592,6 +666,7 @@ function HumanReview() {
                 <option value="contradicted">
                   Contradicted
                 </option>
+                <option value="not_assessed">Not Assessed</option>
               </select>
 
               {/* Reviewer ID */}
@@ -676,6 +751,9 @@ function HumanReview() {
                 disabled={
                   saving ||
                   !questionId ||
+                  !correctnessLabel ||
+                  !evidenceLabel ||
+                  (existingReview && !correctionMode) ||
                   !groundTruthConfirmed
                 }
                 style={{ marginTop: 20 }}
@@ -688,7 +766,7 @@ function HumanReview() {
 
                 {saving
                   ? "Submitting Review..."
-                  : "Submit Human Review"}
+                  : correctionMode ? "Save Corrected Review" : "Submit Human Review"}
               </button>
             </form>
           )}
@@ -701,8 +779,7 @@ function HumanReview() {
           <h3>Existing Human Reviews</h3>
 
           <p className="upload-hint">
-            Previously submitted reviews for this
-            document.
+            Previously submitted reviews for this document (all runs). Only reviews matching the selected run can be corrected above.
           </p>
 
           <button

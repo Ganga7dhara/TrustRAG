@@ -1,0 +1,5 @@
+﻿document_id,method,top_k,questions_evaluated,precision_at_k,recall_at_k,mrr,ndcg_at_k
+efb1b361-5a2c-4288-8320-2cae82c8d464,bm25,5,1,0.4,1.0,0.3333,0.5438
+efb1b361-5a2c-4288-8320-2cae82c8d464,dense,5,1,0.2,0.5,1.0,0.6131
+efb1b361-5a2c-4288-8320-2cae82c8d464,hybrid_rrf,5,1,0.2,0.5,0.3333,0.3066
+efb1b361-5a2c-4288-8320-2cae82c8d464,hybrid_rrf_reranked,5,1,0.2,0.5,0.5,0.3869

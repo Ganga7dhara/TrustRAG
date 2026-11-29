@@ -1,5 +1,3 @@
-
-from pathlib import Path
 from uuid import uuid4, UUID
 from contextlib import asynccontextmanager
 import time
@@ -97,25 +95,29 @@ from evaluation.dataset import (
     load_dataset
 )
 
+from evaluation.research_runs import run_and_save_research_experiment
 from evaluation.results_export import export_results
-from evaluation.human_review import save_human_review, list_human_reviews
+from evaluation.human_review import (
+    save_human_review, list_human_reviews, correct_human_review
+)
 from evaluation.research_metrics import compare_research_systems
+from evaluation.retrieval_api import router as retrieval_evaluation_router
+
+# Configurable PDF storage (Windows and Linux)
+from storage.pdf_storage import (
+    MAX_UPLOAD_SIZE,
+    ensure_upload_directory,
+    get_pdf_path,
+    validate_pdf_filename,
+    validate_pdf_signature,
+)
 
 
 # ==========================================
 # 1. PROJECT CONFIGURATION
 # ==========================================
 
-BASE_DIR = Path(__file__).resolve().parent
-
-UPLOAD_DIR = BASE_DIR.parent / "data" / "uploads"
-
-UPLOAD_DIR.mkdir(
-    parents=True,
-    exist_ok=True
-)
-
-MAX_UPLOAD_SIZE = 10 * 1024 * 1024
+# Upload paths and limits are managed by storage.pdf_storage.
 
 
 # ==========================================
@@ -125,6 +127,7 @@ MAX_UPLOAD_SIZE = 10 * 1024 * 1024
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 
+    ensure_upload_directory()
     initialize_database()
     initialize_memory_tables()
 
@@ -154,7 +157,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
+# Register retrieval evaluation API endpoints
+app.include_router(retrieval_evaluation_router)
 
 # ==========================================
 # 3. REQUEST MODELS
@@ -234,6 +238,11 @@ class EvaluationRequest(BaseModel):
     )
 
 
+class ResearchRunRequest(BaseModel):
+    document_id: str
+    top_k: int = Field(default=3, ge=1, le=5)
+
+
 class DatasetQuestion(BaseModel):
 
     query: str = Field(min_length=1)
@@ -264,6 +273,20 @@ class HumanReviewRequest(BaseModel):
     evidence_label: str = "not_assessed"
     reviewer_notes: str = ""
     reviewer_id: str = Field(min_length=1)
+    ground_truth_confirmed: bool = False
+
+
+class HumanReviewCorrectionRequest(BaseModel):
+    document_id: str
+    run_id: str = Field(min_length=1)
+    question_id: str = Field(min_length=1)
+    system: str
+    review_id: str = Field(min_length=1)
+    correctness_label: str
+    evidence_label: str
+    reviewer_notes: str = ""
+    reviewer_id: str = Field(min_length=1)
+    correction_reason: str = Field(min_length=10)
     ground_truth_confirmed: bool = False
 
 
@@ -441,31 +464,62 @@ def run_adaptive_retrieval(
     chunks,
     top_k
 ):
+    """
+    Adaptive retrieval with CrossEncoder reranking.
+
+    Supports:
+    - BM25
+    - Dense (FAISS)
+    - Hybrid (BM25 + FAISS + RRF)
+
+    All strategies return reranked evidence.
+    """
 
     analysis = analyze_query(query)
-
     strategy = analysis["strategy"]
+
+    if not chunks:
+        return analysis, []
+
+    candidate_count = min(
+        len(chunks),
+        max(top_k * 3, 10)
+    )
 
     if strategy == "bm25":
 
-        results = BM25Retriever(
+        candidates = BM25Retriever(
             chunks
         ).search(
             query,
-            top_k
+            candidate_count
+        )
+
+        results = rerank_results(
+            query,
+            candidates,
+            top_k=top_k
         )
 
     elif strategy == "dense":
 
-        results = run_dense_retrieval(
+        candidates = run_dense_retrieval(
             document_id,
             query,
             chunks,
-            top_k
+            candidate_count
+        )
+
+        results = rerank_results(
+            query,
+            candidates,
+            top_k=top_k
         )
 
     elif strategy == "hybrid":
 
+        # Hybrid retrieval already performs
+        # fusion and CrossEncoder reranking.
         results = run_hybrid_retrieval(
             document_id,
             query,
@@ -632,19 +686,18 @@ async def upload_document(
     file: UploadFile = File(...)
 ):
 
-    if (
-        not file.filename
-        or not file.filename.lower().endswith(".pdf")
-    ):
-
+    try:
+        validate_pdf_filename(file.filename)
+    except ValueError as error:
+        await file.close()
         raise HTTPException(
             status_code=400,
-            detail="Only PDF files are allowed"
-        )
+            detail=str(error),
+        ) from error
 
     document_id = str(uuid4())
 
-    file_path = UPLOAD_DIR / f"{document_id}.pdf"
+    file_path = get_pdf_path(document_id)
 
     index_path = get_index_path(document_id)
 
@@ -674,14 +727,13 @@ async def upload_document(
 
                 output.write(data)
 
-        with file_path.open("rb") as saved_file:
-
-            if saved_file.read(5) != b"%PDF-":
-
-                raise HTTPException(
-                    status_code=400,
-                    detail="Invalid PDF file"
-                )
+        try:
+            validate_pdf_signature(file_path)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=400,
+                detail=str(error),
+            ) from error
 
         pages = extract_pdf_text(
             str(file_path)
@@ -1517,6 +1569,31 @@ def submit_human_review(request: HumanReviewRequest):
     return {"status": "success", "review": review}
 
 
+@app.post("/evaluation/review/correct")
+def correct_existing_human_review(request: HumanReviewCorrectionRequest):
+    document_id, _ = get_stored_chunks(request.document_id)
+    if not request.ground_truth_confirmed:
+        raise HTTPException(400, "Confirm the reference and generated answer before correcting a review")
+    try:
+        corrected = correct_human_review(
+            review_id=request.review_id,
+            document_id=document_id,
+            run_id=request.run_id,
+            question_id=request.question_id,
+            system=request.system,
+            correctness_label=request.correctness_label,
+            evidence_label=request.evidence_label,
+            reviewer_notes=request.reviewer_notes,
+            reviewer_id=request.reviewer_id,
+            correction_reason=request.correction_reason,
+        )
+    except FileNotFoundError as error:
+        raise HTTPException(404, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    return {"status": "success", "review": corrected}
+
+
 @app.get("/evaluation/reviews/{document_id}")
 def get_evaluation_reviews(document_id: str, run_id: str | None = None):
     document_id, _ = get_stored_chunks(document_id)
@@ -1536,3 +1613,69 @@ def get_evaluation_metrics(document_id: str, run_id: str | None = None):
         raise HTTPException(404, str(error)) from error
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
+
+
+# ==========================================
+# 19. VERIFIED RESEARCH EXPERIMENT RUN
+# ==========================================
+
+@app.post("/evaluation/research/run")
+def evaluation_research_run(request: ResearchRunRequest):
+    """Run and persist a verified three-system research comparison."""
+    start = time.perf_counter()
+    document_id, chunks = get_stored_chunks(request.document_id)
+
+    # Validation must compare dataset evidence IDs with real stored chunks.
+    available_chunk_ids = {
+        chunk["chunk_id"]
+        for chunk in chunks
+        if isinstance(chunk, dict) and chunk.get("chunk_id") is not None
+    }
+    if not available_chunk_ids:
+        raise HTTPException(
+            status_code=409,
+            detail="Document has no stored chunks with chunk IDs"
+        )
+
+    def comparison_runner(queries):
+        # The existing EvaluationRequest supports at most ten questions.
+        if len(queries) > 10:
+            raise ValueError(
+                "A research run supports at most 10 verified questions; "
+                "split the dataset into smaller runs"
+            )
+        evaluation_request = EvaluationRequest(
+            document_id=document_id,
+            questions=queries,
+            top_k=request.top_k
+        )
+        _, comparison = run_evaluation_comparison(evaluation_request)
+        return comparison
+
+    try:
+        saved = run_and_save_research_experiment(
+            document_id=document_id,
+            comparison_runner=comparison_runner,
+            available_chunk_ids=available_chunk_ids,
+            minimum_questions=1
+        )
+    except HTTPException:
+        raise
+    except requests.exceptions.RequestException as error:
+        raise_llm_error(error)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except FileExistsError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        **saved,
+        "top_k": request.top_k,
+        "processing_time_ms": elapsed_ms(start),
+        "note": (
+            "Research answers require independent human review; "
+            "verification and confidence are not ground truth."
+        )
+    }

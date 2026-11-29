@@ -15,6 +15,8 @@ import {
   Plus,
   Trash2,
   Save,
+  ShieldCheck,
+  Search,
 } from "lucide-react";
 
 import {
@@ -65,9 +67,99 @@ function Research() {
   );
 
   // API results
+  const [researchRunning, setResearchRunning] = useState(false);
+  const [researchRun, setResearchRun] = useState(null);
+  const [researchTopK, setResearchTopK] = useState(3);
+  const [reviews, setReviews] = useState(null);
+  const [reviewsLoading, setReviewsLoading] = useState(false);
   const [comparison, setComparison] = useState(null);
   const [metrics, setMetrics] = useState(null);
   const [dataset, setDataset] = useState(null);
+
+  // Human verification of reference answers against actual document chunks.
+  const [evidence, setEvidence] = useState(null);
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const [evidenceSaving, setEvidenceSaving] = useState(false);
+  const [selectedQuestionId, setSelectedQuestionId] = useState("");
+  const [selectedChunkIds, setSelectedChunkIds] = useState([]);
+  const [reviewerId, setReviewerId] = useState("");
+  const [evidenceConfirmed, setEvidenceConfirmed] = useState(false);
+  const [evidenceSearch, setEvidenceSearch] = useState("");
+
+  const resetEvidenceSelection = () => {
+    setEvidence(null);
+    setSelectedQuestionId("");
+    setSelectedChunkIds([]);
+    setEvidenceConfirmed(false);
+  };
+
+  const chooseEvidenceQuestion = (questionId, sourceDataset = dataset) => {
+    const item = getDatasetQuestions(sourceDataset).find((q) => q.question_id === questionId);
+    setSelectedQuestionId(questionId);
+    setSelectedChunkIds(Array.isArray(item?.relevant_chunk_ids) ? [...item.relevant_chunk_ids] : []);
+    setEvidenceConfirmed(false);
+  };
+
+  const loadEvidence = async () => {
+    const id = documentId.trim();
+    if (!id || !dataset) {
+      setError("Load the evaluation dataset before inspecting evidence.");
+      return;
+    }
+    setEvidenceLoading(true);
+    setError("");
+    try {
+      const result = await api(`/evaluation/evidence/${encodeURIComponent(id)}`);
+      if (!Array.isArray(result.chunks)) throw new Error("Evidence API did not return a chunks list.");
+      setEvidence(result);
+      setSuccess(`${result.chunks.length} document chunks loaded for human evidence review.`);
+    } catch (err) {
+      setError(err.message || "Unable to load document evidence.");
+    } finally {
+      setEvidenceLoading(false);
+    }
+  };
+
+  const toggleChunk = (chunkId) => {
+    setSelectedChunkIds((current) => current.includes(chunkId)
+      ? current.filter((id) => id !== chunkId)
+      : [...current, chunkId]);
+    setEvidenceConfirmed(false);
+  };
+
+  const saveEvidenceVerification = async () => {
+    const id = documentId.trim();
+    const question = getDatasetQuestions(dataset).find((q) => q.question_id === selectedQuestionId);
+    if (!id || !question) { setError("Select a saved dataset question first."); return; }
+    if (!evidence || !Array.isArray(evidence.chunks)) { setError("Load and inspect the document evidence first."); return; }
+    if (!reviewerId.trim()) { setError("Enter the human reviewer's ID."); return; }
+    if (!selectedChunkIds.length) { setError("Select at least one genuinely supporting chunk."); return; }
+    if (!evidenceConfirmed) { setError("Confirm that you checked the reference answer against the PDF and selected chunks."); return; }
+    const validIds = new Set(evidence.chunks.map((chunk) => chunk.chunk_id));
+    if (selectedChunkIds.some((id) => !validIds.has(id))) { setError("One or more selected chunk IDs are invalid."); return; }
+    setEvidenceSaving(true);
+    setError("");
+    setSuccess("");
+    try {
+      await post("/evaluation/evidence/labels", {
+        document_id: id,
+        question_id: selectedQuestionId,
+        relevant_chunk_ids: [...selectedChunkIds].sort((a, b) => a - b),
+        reviewer_id: reviewerId.trim(),
+        verified: true,
+      });
+      const refreshed = await api(`/evaluation/dataset/${encodeURIComponent(id)}`);
+      setDataset(refreshed);
+      setDatasetMissing(false);
+      setDatasetMessage("Dataset refreshed after evidence verification.");
+      setEvidenceConfirmed(false);
+      setSuccess("Human evidence verification saved successfully. Dataset status refreshed.");
+    } catch (err) {
+      setError(err.message || "Unable to save evidence verification.");
+    } finally {
+      setEvidenceSaving(false);
+    }
+  };
 
   // Ground-truth dataset editor (not auto-verified)
   const [datasetQuestions, setDatasetQuestions] = useState([blankQuestion()]);
@@ -108,7 +200,7 @@ function Research() {
       // Recheck the server to avoid accidentally creating a second dataset.
       try {
         const existing = await api(`/evaluation/dataset/${encodeURIComponent(selectedDocument)}`);
-        setDataset(existing); setDatasetMissing(false);
+        setDataset(existing); resetEvidenceSelection(); setDatasetMissing(false);
         setError("A dataset already exists for this document. Loaded it instead; no changes were saved.");
         return;
       } catch (checkError) {
@@ -174,6 +266,79 @@ function Research() {
       );
     } finally {
       setMetricsLoading(false);
+    }
+  };
+
+  // Run a verified dataset experiment using the persistent research API.
+  const runVerifiedExperiment = async () => {
+    const selectedDocument = documentId.trim();
+    if (!selectedDocument) {
+      setError("Enter a Document ID before starting the verified experiment.");
+      return;
+    }
+    setResearchRunning(true);
+    setError("");
+    setSuccess("");
+    setResearchRun(null);
+    setMetrics(null);
+    setReviews(null);
+    try {
+      const data = await post("/evaluation/research/run", {
+        document_id: selectedDocument,
+        top_k: Number(researchTopK),
+      });
+      if (data.status !== "success" || !data.run_id) {
+        throw new Error("Experiment did not return a successful run ID.");
+      }
+      setResearchRun(data);
+      setRunId(data.run_id);
+      localStorage.setItem("trustrag_document_id", selectedDocument);
+      localStorage.setItem("trustrag_run_id", data.run_id);
+      localStorage.setItem("trustrag_last_research_run", JSON.stringify(data));
+      setSuccess(`Verified experiment saved. Run ID: ${data.run_id}. Independent review is required.`);
+    } catch (err) {
+      setError(err.message || "Verified experiment failed.");
+    } finally {
+      setResearchRunning(false);
+    }
+  };
+
+  const restoreResearchRun = () => {
+    setError("");
+    try {
+      const raw = localStorage.getItem("trustrag_last_research_run");
+      if (!raw) throw new Error("No verified experiment is saved in this browser.");
+      const saved = JSON.parse(raw);
+      if (saved.document_id !== documentId.trim()) {
+        throw new Error("The saved research run belongs to a different document.");
+      }
+      setResearchRun(saved);
+      setRunId(saved.run_id);
+      setSuccess("Previous research run metadata restored.");
+    } catch (err) {
+      setError(err.message || "Unable to restore research run.");
+    }
+  };
+
+  const loadReviews = async () => {
+    const selectedDocument = documentId.trim();
+    const selectedRun = runId.trim();
+    if (!selectedDocument || !selectedRun) {
+      setError("Enter both Document ID and Run ID to load human reviews.");
+      return;
+    }
+    setReviewsLoading(true);
+    setError("");
+    try {
+      const data = await api(
+        `/evaluation/reviews/${encodeURIComponent(selectedDocument)}?run_id=${encodeURIComponent(selectedRun)}`
+      );
+      setReviews(data);
+      setSuccess("Human reviews loaded for the selected run.");
+    } catch (err) {
+      setError(err.message || "Unable to load human reviews.");
+    } finally {
+      setReviewsLoading(false);
     }
   };
 
@@ -419,6 +584,64 @@ function Research() {
         </p>
       </div>
 
+      {/* Verified research experiment */}
+      <div className="document-panel">
+        <div className="document-panel-header">
+          <div className="module-icon"><ShieldCheck size={25} /></div>
+          <div>
+            <h3>Run Verified Research Experiment</h3>
+            <p>Use verified dataset questions automatically and save all three system outputs.</p>
+          </div>
+        </div>
+        <label className="document-label">Active Document ID</label>
+        <input
+          style={fieldStyle}
+          value={documentId}
+          onChange={(event) => {
+            setDocumentId(event.target.value);
+            setDataset(null);
+            resetEvidenceSelection();
+            setResearchRun(null);
+            setMetrics(null);
+            setReviews(null);
+          }}
+          placeholder="Document UUID"
+          disabled={researchRunning}
+        />
+        <label className="document-label" style={{ display: "block", marginTop: 14 }}>Retrieval top_k (1–5)</label>
+        <select
+          style={fieldStyle}
+          value={researchTopK}
+          onChange={(event) => setResearchTopK(Number(event.target.value))}
+          disabled={researchRunning}
+        >
+          {[1, 2, 3, 4, 5].map((value) => <option key={value} value={value}>{value}</option>)}
+        </select>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 16 }}>
+          <button type="button" className="primary-button" onClick={runVerifiedExperiment} disabled={researchRunning || loading}>
+            {researchRunning ? <LoaderCircle size={18} className="spin" /> : <Play size={18} />}
+            {researchRunning ? "Running verified experiment..." : "Run Verified Experiment"}
+          </button>
+          <button type="button" className="document-secondary-button" onClick={restoreResearchRun} disabled={researchRunning}>
+            <RefreshCw size={17} /> Restore Last Research Run
+          </button>
+        </div>
+        {researchRunning && <p className="upload-hint" style={{ marginTop: 12 }}>Ollama may take several minutes. Keep this page open.</p>}
+        {researchRun && (
+          <div style={{ marginTop: 18, padding: 16, background: "#f3f7fa", borderRadius: 10 }}>
+            <p><strong>Run ID:</strong> {researchRun.run_id}</p>
+            <p><strong>Questions evaluated:</strong> {researchRun.questions_evaluated}</p>
+            <p><strong>Systems:</strong> {(researchRun.systems || []).join(", ")}</p>
+            <p><strong>Execution time:</strong> {typeof researchRun.processing_time_ms === "number" ? `${(researchRun.processing_time_ms / 1000).toFixed(2)} seconds` : "Not available"}</p>
+            <p style={{ overflowWrap: "anywhere" }}><strong>Saved JSON:</strong> {researchRun.json_path || "Not available"}</p>
+            <p className="upload-hint">The JSON file is stored on the backend machine. Human review is required before reporting accuracy.</p>
+            <button type="button" className="document-secondary-button" onClick={() => copyText(researchRun.run_id)}>
+              <Copy size={16} /> Copy Run ID
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* Run comparison */}
       <div className="document-panel">
         <div className="document-panel-header">
@@ -427,7 +650,7 @@ function Research() {
           </div>
 
           <div>
-            <h3>Run Research Comparison</h3>
+            <h3>Manual Question Comparison</h3>
 
             <p>
               Each question will be evaluated by all
@@ -445,7 +668,7 @@ function Research() {
             <input
               value={documentId}
               onChange={(event) =>
-                (setDocumentId(event.target.value), setDataset(null), setDatasetMissing(false), setDatasetMessage(""))
+                (setDocumentId(event.target.value), setDataset(null), resetEvidenceSelection(), setDatasetMissing(false), setDatasetMessage(""))
               }
               placeholder="Enter Document ID"
               disabled={loading}
@@ -543,6 +766,8 @@ function Research() {
             value={runId}
             onChange={(event) => {
               setRunId(event.target.value);
+              setReviews(null);
+              setMetrics(null);
 
               localStorage.setItem(
                 "trustrag_run_id",
@@ -570,6 +795,29 @@ function Research() {
             Load Metrics
           </button>
         </div>
+
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 14 }}>
+          <button type="button" className="document-secondary-button" onClick={loadReviews} disabled={reviewsLoading}>
+            {reviewsLoading ? <LoaderCircle size={17} className="spin" /> : <ShieldCheck size={17} />}
+            {reviewsLoading ? "Loading Reviews..." : "Load Human Reviews"}
+          </button>
+        </div>
+        {reviews && (
+          <div style={{ marginTop: 16 }}>
+            <h4>Human Reviews — Run {runId}</h4>
+            <p className="upload-hint">{reviews.total_reviews ?? (reviews.reviews || []).length} saved review(s)</p>
+            {(reviews.reviews || []).length === 0 ? (
+              <p className="upload-hint">No reviews for this run yet. Submit reviews through the Human Review page.</p>
+            ) : (reviews.reviews || []).map((review, index) => (
+              <div key={review.review_id || index} style={{ padding: 12, border: "1px solid #dce7ec", borderRadius: 9, marginTop: 10 }}>
+                <strong>{SYSTEMS.find((item) => item.key === review.system)?.label || review.system}</strong>
+                <p>Correctness: {review.correctness_label || "Not assessed"}</p>
+                <p>Evidence: {review.evidence_label || "Not assessed"}</p>
+                <p style={{ overflowWrap: "anywhere" }}>Question: {review.query || review.question_id || "N/A"}</p>
+              </div>
+            ))}
+          </div>
+        )}
 
         <button
           type="button"
@@ -807,7 +1055,7 @@ function Research() {
       <div className="document-panel">
         <div className="document-panel-header">
           <div className="module-icon"><FileText size={24} /></div>
-          <div><h3>Evaluation Dataset Manager</h3><p>Create or load verified reference questions without Swagger.</p></div>
+          <div><h3>Evaluation Dataset Manager</h3><p>Create or load reference questions without Swagger; verification is separate.</p></div>
         </div>
         <p className="upload-hint">Uses the Active Document ID entered above. First load the dataset to check whether it already exists.</p>
         <button type="button" className="document-secondary-button" onClick={loadDataset} disabled={datasetLoading || datasetSaving}>
@@ -829,6 +1077,79 @@ function Research() {
               <Copy size={17} /> Use Dataset Questions for Comparison
             </button>
             <p className="upload-hint">Existing datasets are read-only because the backend does not currently support safe dataset editing.</p>
+            <div style={{ marginTop: 22, padding: 18, border: "1px solid #dce7ec", borderRadius: 12 }}>
+              <h3 style={{ marginTop: 0 }}>Human Evidence Verification</h3>
+              <p className="upload-hint">Review the reference answer against the original PDF and select every document chunk that genuinely supports it. This labels ground truth; it is not automated answer verification.</p>
+              <label className="document-label" style={{ display: "block", marginTop: 12 }}>Dataset question</label>
+              <select
+                style={fieldStyle}
+                value={selectedQuestionId}
+                onChange={(event) => chooseEvidenceQuestion(event.target.value)}
+                disabled={evidenceSaving}
+              >
+                <option value="">Select a question</option>
+                {getDatasetQuestions(dataset).map((q) => (
+                  <option key={q.question_id} value={q.question_id}>{q.query}</option>
+                ))}
+              </select>
+              {getDatasetQuestions(dataset).filter((q) => q.question_id === selectedQuestionId).map((q) => (
+                <div key={q.question_id} style={{ background: "#f3f7fa", borderRadius: 9, padding: 14, marginTop: 12 }}>
+                  <p><strong>Reference answer:</strong> {q.reference_answer}</p>
+                  <p><strong>Supporting PDF pages:</strong> {(q.supporting_pages || []).join(", ") || "Not specified"}</p>
+                  <p><strong>Current status:</strong> {q.verified ? "Verified" : "Pending"}</p>
+                  <p><strong>Existing relevant chunk IDs:</strong> {(q.relevant_chunk_ids || []).join(", ") || "None"}</p>
+                </div>
+              ))}
+              <button type="button" className="document-secondary-button" onClick={loadEvidence}
+                disabled={!selectedQuestionId || evidenceLoading || evidenceSaving} style={{ marginTop: 14 }}>
+                {evidenceLoading ? <LoaderCircle size={17} className="spin" /> : <Search size={17} />}
+                {evidenceLoading ? "Loading evidence..." : "Load Document Evidence Chunks"}
+              </button>
+              {evidence && selectedQuestionId && (
+                <>
+                  <p className="upload-hint" style={{ marginTop: 12 }}>
+                    {evidence.chunks.length} chunks available. Select chunks by their actual content, not page number alone.
+                  </p>
+                  <input style={fieldStyle} value={evidenceSearch}
+                    onChange={(event) => setEvidenceSearch(event.target.value)}
+                    placeholder="Filter chunks by text, page, or chunk ID" />
+                  <div style={{ maxHeight: 380, overflowY: "auto", marginTop: 12, border: "1px solid #dce7ec", borderRadius: 9 }}>
+                    {evidence.chunks.filter((chunk) => {
+                      const query = evidenceSearch.trim().toLowerCase();
+                      return !query || `${chunk.chunk_id} ${chunk.page_number ?? chunk.page ?? ""} ${chunk.text ?? chunk.content ?? ""}`.toLowerCase().includes(query);
+                    }).map((chunk) => (
+                      <label key={chunk.chunk_id} style={{ display: "block", padding: 12, borderBottom: "1px solid #e4edf2", cursor: "pointer" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                          <input type="checkbox" checked={selectedChunkIds.includes(chunk.chunk_id)}
+                            onChange={() => toggleChunk(chunk.chunk_id)} disabled={evidenceSaving} />
+                          <strong>Chunk {chunk.chunk_id}</strong>
+                          <span style={{ color: "#586c79", fontSize: 12 }}>Page {chunk.page_number ?? chunk.page ?? "N/A"}</span>
+                        </div>
+                        <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: "8px 0 0 26px", fontSize: 13 }}>
+                          {chunk.text ?? chunk.content ?? "No chunk text available"}
+                        </p>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="upload-hint">Selected chunk IDs: {selectedChunkIds.length ? [...selectedChunkIds].sort((a, b) => a - b).join(", ") : "None"}</p>
+                  <label className="document-label" style={{ display: "block", marginTop: 12 }}>Human reviewer ID</label>
+                  <input style={fieldStyle} value={reviewerId} onChange={(event) => setReviewerId(event.target.value)}
+                    placeholder="researcher_01" disabled={evidenceSaving} />
+                  <label style={{ display: "flex", gap: 10, alignItems: "flex-start", marginTop: 14, fontSize: 13 }}>
+                    <input type="checkbox" checked={evidenceConfirmed} onChange={(event) => setEvidenceConfirmed(event.target.checked)}
+                      disabled={evidenceSaving} />
+                    I independently checked the reference answer against the original PDF and confirmed that the selected chunks support it.
+                  </label>
+                  <button type="button" className="primary-button" onClick={saveEvidenceVerification}
+                    disabled={evidenceSaving || !selectedChunkIds.length || !reviewerId.trim() || !evidenceConfirmed}
+                    style={{ marginTop: 16 }}>
+                    {evidenceSaving ? <LoaderCircle size={17} className="spin" /> : <ShieldCheck size={17} />}
+                    {evidenceSaving ? "Saving verification..." : "Save Human Verification"}
+                  </button>
+                </>
+              )}
+            </div>
+
           </div>
         )}
         {!dataset && (

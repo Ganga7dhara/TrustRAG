@@ -1,0 +1,5 @@
+﻿document_id,question_id,query,method,top_k,retrieved_chunk_ids,precision_at_k,recall_at_k,reciprocal_rank,ndcg_at_k
+efb1b361-5a2c-4288-8320-2cae82c8d464,d2786477-1321-4629-a0e1-6c50758f7671,What is the main objective of this research?,bm25,5,"[6, 10, 3, 9, 1]",0.4,1.0,0.3333,0.5438
+efb1b361-5a2c-4288-8320-2cae82c8d464,d2786477-1321-4629-a0e1-6c50758f7671,What is the main objective of this research?,dense,5,"[1, 10, 7, 6, 0]",0.2,0.5,1.0,0.6131
+efb1b361-5a2c-4288-8320-2cae82c8d464,d2786477-1321-4629-a0e1-6c50758f7671,What is the main objective of this research?,hybrid_rrf,5,"[10, 6, 1, 7, 9]",0.2,0.5,0.3333,0.3066
+efb1b361-5a2c-4288-8320-2cae82c8d464,d2786477-1321-4629-a0e1-6c50758f7671,What is the main objective of this research?,hybrid_rrf_reranked,5,"[10, 1, 8, 2, 5]",0.2,0.5,0.5,0.3869
